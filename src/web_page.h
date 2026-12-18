@@ -93,6 +93,10 @@ table.kv td{padding:2px 14px 2px 0;vertical-align:top;overflow-wrap:anywhere}
  .st{grid-template-columns:1.6em 1fr auto;gap:6px;padding:8px 0;border-bottom:1px solid var(--line);margin:0}
  .st:last-child{border-bottom:0}
  .st .b{grid-row:1;grid-column:3}
+ #savedList>div{flex-wrap:wrap;padding:6px 0}  /* speaker name on one line, controls below */
+ #savedList>div>span:first-child{flex:1 1 100%}
+ #savedList .b{flex:1 1 100%}
+ #savedList .b select{flex:1;width:auto}
  table.kv{width:100%}
 }
 </style></head><body>
