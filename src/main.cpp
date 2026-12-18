@@ -60,7 +60,7 @@ static constexpr uint32_t PORTAL_IDLE_TIMEOUT_MS    = 5 * 60 * 1000;  // then re
 static constexpr uint32_t BT_PAIR_WINDOW_MS         = 90000;
 static constexpr uint8_t  BT_INQUIRY_LEN            = 6;      // x1.28 s ≈ 7.7 s per scan
 static constexpr uint8_t  BT_CONNECTING_MAX_BEATS   = 3;      // x10 s heartbeat
-static constexpr uint32_t BT_SELECT_TIMEOUT_MS      = 60000;  // picked speaker unreachable -> any saved one
+static constexpr uint32_t BT_FALLBACK_TIMEOUT_MS      = 60000;  // speaker in use unreachable -> any saved one
 static constexpr uint32_t BT_WRITE_TIMEOUT_MS       = 3000;   // covers A2DP media start
 static constexpr uint32_t STREAM_STALL_TIMEOUT_MS   = 8000;
 static constexpr uint32_t STREAM_RETRY_MS           = 15000;  // after every station failed
@@ -179,6 +179,7 @@ public:
         } else {
             Serial.println("[BT] No speaker remembered yet — put one in pairing mode nearby.");
         }
+        startLinkWait();
         start();
         started = true;
     }
@@ -506,23 +507,29 @@ private:
     bool          pairPending   = false;
     volatile bool pairAttempt   = false;
     esp_bd_addr_t pairAttemptBda = {0};
-    // Speaker picked in the saved list, not connected yet. Until the timeout
-    // only it may connect; afterwards every saved speaker is paged in turn
-    // and accepted (selectFallback), until one of them connects.
-    bool          selectWaiting  = false;
-    bool          selectFallback = false;
-    uint32_t      selectUntilMs  = 0;
+    // No speaker connected (boot, speaker gone, other one picked): until the
+    // timeout only the speaker in use may connect; afterwards every saved
+    // speaker is paged in turn and accepted (linkFallback) until one connects.
+    bool          linkWaiting  = false;
+    bool          linkFallback = false;
+    uint32_t      linkWaitUntilMs  = 0;
     size_t        fallbackIndex  = 0;
 
-    // True once the picked speaker stayed unreachable for the timeout.
-    bool selectTimedOut() {
-        if (!selectWaiting) return false;
-        if (!selectFallback && int32_t(millis() - selectUntilMs) >= 0) {
-            selectFallback = true;
+    void startLinkWait() {
+        linkWaiting     = true;
+        linkFallback    = false;
+        linkWaitUntilMs = millis() + BT_FALLBACK_TIMEOUT_MS;
+    }
+
+    // True once the speaker in use stayed unreachable for the timeout.
+    bool linkWaitTimedOut() {
+        if (!linkWaiting) return false;
+        if (!linkFallback && int32_t(millis() - linkWaitUntilMs) >= 0) {
+            linkFallback = true;
             fallbackIndex  = 0;
-            Serial.println("[BT] Picked speaker unreachable for 1 min — any saved speaker may connect again.");
+            Serial.println("[BT] Speaker in use unreachable for 1 min — any saved speaker may connect again.");
         }
-        return selectFallback;
+        return linkFallback;
     }
 
     // Next saved, not blocked speaker to page while falling back.
@@ -537,9 +544,9 @@ private:
         return false;
     }
 
-    void endSelectWait() {
-        selectWaiting  = false;
-        selectFallback = false;
+    void endLinkWait() {
+        linkWaiting  = false;
+        linkFallback = false;
     }
 
     void rememberScan(const char* name, const uint8_t* bda, int rssi) {
@@ -713,7 +720,7 @@ private:
         // itself) is turned away, but keeps its pairing.
         const bool otherSaved = !isCandidate && btIsSaved(bda) &&
             (pairingSecondsLeft() > 0 ||
-             (has_last_connection() && !sameBda(bda, last_connection) && !selectTimedOut()));
+             (has_last_connection() && !sameBda(bda, last_connection) && !linkWaitTimedOut()));
         if (otherSaved) {
             esp_bd_addr_t addr;
             memcpy(addr, bda, ESP_BD_ADDR_LEN);
@@ -746,7 +753,7 @@ private:
         prePairValid = false;
         pairPending = false;
         pairAttempt = false;
-        endSelectWait();
+        endLinkWait();
         memcpy(newBda, bda, ESP_BD_ADDR_LEN);
         if (isCandidate) {
             strlcpy(newName, candidateName, sizeof(newName));
@@ -779,6 +786,7 @@ private:
         s_media_state = 0;
         if (wasConnected) {
             Serial.println("[BT] Speaker disconnected.");
+            startLinkWait();
             lastStepWasInquiry = true;   // page the known speaker first
         } else if (pairAttempt && !pairPending) {
             Serial.println("[BT] Pairing with the picked speaker failed — scanning on.");
@@ -812,7 +820,7 @@ private:
         if (has_last_connection() && sameBda(last_connection, bda)) {
             clean_last_connection();
             lastStepWasInquiry = false;  // next search step: inquiry
-            endSelectWait();
+            startLinkWait();             // later: page the other saved ones
         }
         if (prePairValid && sameBda(prePairBda, bda)) {
             prePairValid = false;
@@ -829,9 +837,7 @@ private:
         const bool linked = s_a2d_state == APP_AV_STATE_CONNECTED && sameBda(peer_bd_addr, bda);
         set_last_connection(bda);
         if (linked) return;              // already playing on it
-        selectWaiting  = true;           // others are turned away for a while
-        selectFallback = false;
-        selectUntilMs  = millis() + BT_SELECT_TIMEOUT_MS;
+        startLinkWait();                 // others are turned away for a while
         if (s_a2d_state == APP_AV_STATE_CONNECTING && sameBda(attemptBda, bda)) return;
         Serial.printf("[BT] Switching to speaker %s\n", to_str(bda));
         dropLink();
@@ -846,7 +852,7 @@ private:
         }
         pairPending = false;
         pairAttempt = false;
-        endSelectWait();
+        endLinkWait();
         dropLink();
         clean_last_connection();         // stays saved; only scanning now
         lastStepWasInquiry = false;
@@ -911,6 +917,7 @@ private:
                 Serial.println("[BT] No new speaker paired — back to the previous one.");
                 set_last_connection(prePairBda);
                 lastStepWasInquiry = true;
+                startLinkWait();
             }
             prePairValid = false;
             pairPending = false;
@@ -930,8 +937,8 @@ private:
             return;
         }
         esp_bd_addr_t fallbackBda;
-        if (lastStepWasInquiry && selectTimedOut() && nextFallbackSpeaker(fallbackBda)) {
-            // Picked speaker out of reach: try every saved one in turn.
+        if (lastStepWasInquiry && linkWaitTimedOut() && nextFallbackSpeaker(fallbackBda)) {
+            // Speaker in use out of reach: try every saved one in turn.
             lastStepWasInquiry = false;
             Serial.printf("[BT] Paging saved speaker %s ...\n", to_str(fallbackBda));
             connectTo(fallbackBda);
