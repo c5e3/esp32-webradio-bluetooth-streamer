@@ -1,0 +1,8 @@
+# Store text files with LF line endings in the repository
+* text=auto
+
+# Windows PowerShell 5.1 scripts keep CRLF
+*.ps1 text eol=crlf
+
+# Generated audio data: hide from diffs and language stats
+src/voice_clips.cpp linguist-generated=true -diff
